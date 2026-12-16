@@ -26,8 +26,8 @@ func decodeObject(typ plumbing.ObjectType, content []byte) (plumbing.EncodedObje
 }
 
 // referencedSHA1s returns all the SHA1s referenced by the given object.
-// Mirrors the Python get_referenced_sha1(): commits reference their tree and
-// parents, trees reference their entries, blobs and tags reference nothing.
+// Commits reference their tree and parents, trees reference their entries,
+// annotated tags reference their target, and blobs reference nothing.
 func referencedSHA1s(typ plumbing.ObjectType, content []byte) ([]string, error) {
 	obj, err := decodeObject(typ, content)
 	if err != nil {
@@ -53,7 +53,13 @@ func referencedSHA1s(typ plumbing.ObjectType, content []byte) ([]string, error) 
 		for _, entry := range tree.Entries {
 			objs = append(objs, entry.Hash.String())
 		}
-	case plumbing.BlobObject, plumbing.TagObject:
+	case plumbing.TagObject:
+		tag := new(object.Tag)
+		if err := tag.Decode(obj); err != nil {
+			return nil, err
+		}
+		objs = append(objs, tag.Target.String())
+	case plumbing.BlobObject:
 		// no references
 	default:
 		return nil, &unexpectedTypeError{typ}
@@ -142,7 +148,7 @@ func packObjects(packPath, idxPath string) (packedObjs, referencedObjs []string,
 	defer file.Close()
 
 	// A threshold of 0 keeps every object in memory; objects are parsed one
-	// at a time and only commits/trees (small) are read below.
+	// at a time and only commits, trees, and tags are read below.
 	pack := packfile.NewPackfile(idx, fs, file, 0)
 
 	entries, err := idx.Entries()
@@ -167,9 +173,9 @@ func packObjects(packPath, idxPath string) (packedObjs, referencedObjs []string,
 
 		packedObjs = append(packedObjs, entry.Hash.String())
 
-		// Blobs and tags reference no other objects: skip reading (and
-		// decompressing) their content entirely.
-		if typ := obj.Type(); typ != plumbing.CommitObject && typ != plumbing.TreeObject {
+		// Blobs reference no other objects: skip reading (and decompressing)
+		// their content entirely. Commits, trees, and annotated tags do.
+		if typ := obj.Type(); typ != plumbing.CommitObject && typ != plumbing.TreeObject && typ != plumbing.TagObject {
 			continue
 		}
 

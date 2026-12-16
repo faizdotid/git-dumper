@@ -108,7 +108,7 @@ Mitigations built in:
 - TLS certificate verification is enabled by default (`-k` disables it).
 - Before `git checkout .`, unsafe `.git/config` keys are commented out:
   `core.fsmonitor`, `core.sshcommand`, `core.askpass`, `core.editor`,
-  `core.pager`, `core.hooksPath`, `include.path` / `includeIf.*.path` and
+  `core.pager`, `core.hooksPath`, `core.worktree`, `include.path` / `includeIf.*.path` and
   `filter.*.smudge` / `clean` / `process` / `required`. Both section form
   (`[core]` + `editor = ...`) and dotted form (`core.editor = ...`) are handled.
 - `git checkout` runs with `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`,

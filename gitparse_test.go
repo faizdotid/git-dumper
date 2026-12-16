@@ -18,10 +18,10 @@ import (
 )
 
 type fixtureObjects struct {
-	blob, tree, commit plumbing.Hash
+	blob, tree, commit, tag plumbing.Hash
 }
 
-// buildFixture creates a blob, a tree and a commit in the given storage.
+// buildFixture creates a blob, tree, commit, and annotated tag in the given storage.
 func buildFixture(t *testing.T, st *memory.Storage) fixtureObjects {
 	t.Helper()
 
@@ -70,7 +70,23 @@ func buildFixture(t *testing.T, st *memory.Storage) fixtureObjects {
 		t.Fatal(err)
 	}
 
-	return fixtureObjects{blob: blobHash, tree: treeHash, commit: commitHash}
+	tag := &object.Tag{
+		Name:       "v1",
+		Tagger:     sig,
+		Message:    "tag\n",
+		TargetType: plumbing.CommitObject,
+		Target:     commitHash,
+	}
+	tagObj := st.NewEncodedObject()
+	if err := tag.Encode(tagObj); err != nil {
+		t.Fatal(err)
+	}
+	tagHash, err := st.SetEncodedObject(tagObj)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return fixtureObjects{blob: blobHash, tree: treeHash, commit: commitHash, tag: tagHash}
 }
 
 // writeLooseObject writes an object in the loose format
@@ -157,6 +173,19 @@ func TestGetReferencedSHA1(t *testing.T) {
 	if len(refs) != 0 {
 		t.Errorf("blob refs = %v, want none", refs)
 	}
+
+	tagObj, err := st.EncodedObject(plumbing.AnyObject, objs.tag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tagPath := writeLooseObject(t, root, objs.tag, tagObj)
+	refs, err = getReferencedSHA1(tagPath)
+	if err != nil {
+		t.Fatalf("getReferencedSHA1(tag): %s", err)
+	}
+	if len(refs) != 1 || refs[0] != objs.commit.String() {
+		t.Errorf("tag refs = %v, want [%s]", refs, objs.commit)
+	}
 }
 
 func TestGetReferencedSHA1Garbage(t *testing.T) {
@@ -225,7 +254,7 @@ func writeFixturePack(t *testing.T, st *memory.Storage, objs fixtureObjects, dir
 		t.Fatal(err)
 	}
 	encoder := packfile.NewEncoder(packFile, st, false)
-	if _, err := encoder.Encode([]plumbing.Hash{objs.commit, objs.tree, objs.blob}, 10); err != nil {
+	if _, err := encoder.Encode([]plumbing.Hash{objs.commit, objs.tree, objs.blob, objs.tag}, 10); err != nil {
 		packFile.Close()
 		t.Fatalf("pack encode: %s", err)
 	}
@@ -278,7 +307,7 @@ func TestPackObjects(t *testing.T) {
 		t.Fatalf("packObjects: %s", err)
 	}
 
-	wantPacked := sortedHashes([]string{objs.blob.String(), objs.tree.String(), objs.commit.String()})
+	wantPacked := sortedHashes([]string{objs.blob.String(), objs.tree.String(), objs.commit.String(), objs.tag.String()})
 	gotPacked := sortedHashes(packed)
 	if len(gotPacked) != len(wantPacked) {
 		t.Fatalf("packed objects = %v, want %v", gotPacked, wantPacked)
@@ -289,9 +318,9 @@ func TestPackObjects(t *testing.T) {
 		}
 	}
 
-	// The commit references the tree and the tree references the blob.
-	// Blobs must not be read/decompressed, so they contribute nothing.
-	wantRefs := map[string]bool{objs.tree.String(): true, objs.blob.String(): true}
+	// The commit references the tree, the tree references the blob, and the
+	// annotated tag references the commit. Blobs contribute no references.
+	wantRefs := map[string]bool{objs.tree.String(): true, objs.blob.String(): true, objs.commit.String(): true}
 	if len(referenced) != len(wantRefs) {
 		t.Fatalf("referenced objects = %v, want %v", referenced, wantRefs)
 	}
@@ -322,8 +351,8 @@ func TestPackObjectsRelativePath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("packObjects with relative paths: %s", err)
 	}
-	if len(packed) != 3 {
-		t.Errorf("packed objects = %v, want 3", packed)
+	if len(packed) != 4 {
+		t.Errorf("packed objects = %v, want 4", packed)
 	}
 }
 

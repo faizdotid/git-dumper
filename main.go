@@ -1,13 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"flag"
 	"fmt"
 	"io"
+	urlpkg "net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -48,7 +51,6 @@ func (s *stringSlice) Set(v string) error {
 var (
 	headRegex    = regexp.MustCompile(`^(?:ref:.*|[0-9a-f]{40})$`)
 	branchRegex  = regexp.MustCompile(`^[A-Za-z0-9\-\._]+$`)
-	sha1Regex    = regexp.MustCompile(`(^|\s)([a-f0-9]{40})($|\s)`)
 	infoPacksSha = regexp.MustCompile(`pack-([a-f0-9]{40})\.pack`)
 )
 
@@ -82,21 +84,21 @@ func gitCheckoutEnv(proxy string) []string {
 	return env
 }
 
-// gitCheckout runs `git checkout .` in directory, propagating the proxy
-// through ALL_PROXY like the Python version does.
-func gitCheckout(directory, proxy string, ignoreErrors bool) error {
-	cmd := exec.Command("git", "checkout", ".")
-	cmd.Dir = directory
-	cmd.Env = gitCheckoutEnv(proxy)
-	if ignoreErrors {
-		devnull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
-		if err == nil {
-			defer devnull.Close()
-			cmd.Stderr = devnull
-		}
-		_ = cmd.Run()
-		return nil
+// gitCheckout runs `git checkout .` with explicit repository and work-tree
+// paths so configuration cannot redirect writes outside directory.
+func gitCheckout(directory, proxy string) error {
+	absDirectory, err := filepath.Abs(directory)
+	if err != nil {
+		return err
 	}
+	cmd := exec.Command("git",
+		"--git-dir="+filepath.Join(absDirectory, ".git"),
+		"--work-tree="+absDirectory,
+		"-c", "core.bare=false",
+		"checkout", ".",
+	)
+	cmd.Dir = absDirectory
+	cmd.Env = gitCheckoutEnv(proxy)
 	return cmd.Run()
 }
 
@@ -119,7 +121,7 @@ func ensureGitDirs(directory string) error {
 // sanitizeAndCheckout sanitizes `.git/config` and restores the working tree.
 // A missing config is reported instead of silently running git on a partial
 // repository.
-func sanitizeAndCheckout(cfg *Config, ignoreErrors bool) error {
+func sanitizeAndCheckout(cfg *Config) error {
 	configPath := filepath.Join(cfg.Directory, ".git", "config")
 	if !fileExists(configPath) {
 		return fmt.Errorf("%s not found; skipping git checkout", configPath)
@@ -131,14 +133,14 @@ func sanitizeAndCheckout(cfg *Config, ignoreErrors bool) error {
 
 	printf("[*] Sanitizing .git/config\n")
 	if err := sanitizeFile(configPath); err != nil {
-		eprintf("[!] Failed to sanitize %s: %s\n", configPath, err)
+		return fmt.Errorf("failed to sanitize %s: %w", configPath, err)
 	}
 	printf("[*] Running git checkout .\n")
-	return gitCheckout(cfg.Directory, cfg.Proxy, ignoreErrors)
+	return gitCheckout(cfg.Directory, cfg.Proxy)
 }
 
-// objectSHAs scans files (refs, logs, ...) for 40-char SHA1s, skipping the
-// null object id.
+// objectSHAs scans whitespace-delimited Git metadata for SHA1s, including
+// peeled packed refs, and skips the null object id.
 func objectSHAs(paths []string) map[string]bool {
 	objs := make(map[string]bool)
 	for _, path := range paths {
@@ -146,11 +148,12 @@ func objectSHAs(paths []string) map[string]bool {
 		if err != nil {
 			continue
 		}
-		for _, m := range sha1Regex.FindAllStringSubmatch(string(content), -1) {
-			if m[2] == zeroSHA1 {
+		for _, field := range strings.Fields(string(content)) {
+			candidate := strings.TrimPrefix(field, "^")
+			if candidate == zeroSHA1 || !isSHA1(candidate) {
 				continue
 			}
-			objs[m[2]] = true
+			objs[candidate] = true
 		}
 	}
 	return objs
@@ -189,17 +192,18 @@ func fetchGit(cfg *Config) int {
 	}
 	printf("[%d]\n", resp.StatusCode)
 
-	body, err := io.ReadAll(resp.Body)
+	if valid, reason := verifyResponse(resp, cfg.AnyStatus); !valid {
+		f.reject(resp, ".git/HEAD", reason)
+		resp.Body.Close()
+		return 1
+	}
+	body, err := readResponseBody(resp.Body, cfg.MaxSize)
 	resp.Body.Close()
 	if err != nil {
 		eprintf("error: Unable to read %s/.git/HEAD: %s\n", cfg.URL, err)
 		return 1
 	}
-
-	if valid, reason := verifyResponse(resp, cfg.AnyStatus); !valid {
-		f.reject(resp, ".git/HEAD", reason)
-		return 1
-	} else if !headRegex.MatchString(strings.TrimSpace(string(body))) {
+	if !headRegex.MatchString(strings.TrimSpace(string(body))) {
 		eprintf("error: %s/.git/HEAD is not a git HEAD file\n", cfg.URL)
 		return 1
 	}
@@ -214,8 +218,13 @@ func fetchGit(cfg *Config) int {
 	printf("[%d]\n", resp.StatusCode)
 
 	if (resp.StatusCode == 200 || cfg.AnyStatus) && isHTML(resp) {
-		indexed := getIndexedFiles(resp.Body)
+		body, err := readResponseBody(resp.Body, cfg.MaxSize)
 		resp.Body.Close()
+		if err != nil {
+			eprintf("error: Unable to read %s/.git/: %s\n", cfg.URL, err)
+			return 1
+		}
+		indexed := getIndexedFiles(bytes.NewReader(body))
 		for _, file := range indexed {
 			if file != "HEAD" {
 				continue
@@ -229,11 +238,11 @@ func fetchGit(cfg *Config) int {
 				f.recursiveDownloadTask,
 			)
 
-			if err := sanitizeAndCheckout(cfg, false); err != nil {
+			if err := sanitizeAndCheckout(cfg); err != nil {
 				eprintf("error: %s\n", err)
 				return 1
 			}
-			return 0
+			return f.result()
 		}
 	}
 	if resp.Body != nil {
@@ -342,14 +351,15 @@ func fetchGit(cfg *Config) int {
 		}
 	}
 
-	processTasks(tasks, nil, cfg.Jobs, f.downloadTask)
+	processTasks(tasks, nil, cfg.Jobs, f.requiredDownloadTask)
 
 	// find objects
 	printf("[*] Finding objects\n")
 	packedObjs := make(map[string]bool)
 
-	// .git/packed-refs, .git/info/refs, .git/refs/*, .git/logs/*
+	// .git/HEAD, .git/packed-refs, .git/info/refs, .git/refs/*, .git/logs/*
 	files := []string{
+		filepath.Join(cfg.Directory, ".git", "HEAD"),
 		filepath.Join(cfg.Directory, ".git", "packed-refs"),
 		filepath.Join(cfg.Directory, ".git", "info", "refs"),
 		filepath.Join(cfg.Directory, ".git", "FETCH_HEAD"),
@@ -371,8 +381,9 @@ func fetchGit(cfg *Config) int {
 	indexPath := filepath.Join(cfg.Directory, ".git", "index")
 	if fileExists(indexPath) {
 		// A corrupt/garbage index (e.g. an error page saved via --any-status)
-		// must not abort the whole dump; skip it and rely on other sources.
+		// marks the dump incomplete but does not stop discovery from other sources.
 		if entries, err := indexObjects(indexPath); err != nil {
+			f.failRequired()
 			eprintf("[!] Skipping unparseable .git/index: %s\n", err)
 		} else {
 			for _, obj := range entries {
@@ -391,9 +402,10 @@ func fetchGit(cfg *Config) int {
 			}
 			packPath := filepath.Join(packDir, name)
 			idxPath := filepath.Join(packDir, strings.TrimSuffix(name, ".pack")+".idx")
-			// A corrupt pack/idx must not abort the dump; skip it and continue.
+			// A corrupt pack/idx marks the dump incomplete but discovery continues.
 			packed, referenced, err := packObjects(packPath, idxPath)
 			if err != nil {
+				f.failRequired()
 				eprintf("[!] Skipping unparseable pack %s: %s\n", name, err)
 				continue
 			}
@@ -419,10 +431,11 @@ func fetchGit(cfg *Config) int {
 	processTasks(tasks, done, cfg.Jobs, f.findObjectsTask)
 
 	// git checkout
-	if err := sanitizeAndCheckout(cfg, true); err != nil {
-		eprintf("[!] %s\n", err)
+	if err := sanitizeAndCheckout(cfg); err != nil {
+		eprintf("error: %s\n", err)
+		return 1
 	}
-	return 0
+	return f.result()
 }
 
 // cliFlags holds the raw command-line values before validation.
@@ -474,6 +487,45 @@ func printUsage(w io.Writer) {
 	fs := newFlagSet(&f)
 	fs.SetOutput(w)
 	fs.PrintDefaults()
+}
+
+// normalizeProxy validates and converts the supported shorthand proxy forms
+// to an absolute proxy URL.
+func normalizeProxy(raw string) (string, error) {
+	if strings.HasPrefix(raw, "socks5:") && !strings.HasPrefix(raw, "socks5://") {
+		raw = "socks5://" + strings.TrimPrefix(raw, "socks5:")
+	} else if strings.HasPrefix(raw, "socks4:") && !strings.HasPrefix(raw, "socks4://") {
+		raw = "socks4://" + strings.TrimPrefix(raw, "socks4:")
+	} else if !strings.Contains(raw, "://") {
+		raw = "socks5://" + raw
+	}
+
+	proxyURL, err := urlpkg.Parse(raw)
+	if err != nil {
+		return "", err
+	}
+	switch proxyURL.Scheme {
+	case "http", "socks4", "socks5":
+	default:
+		return "", fmt.Errorf("unsupported scheme %q", proxyURL.Scheme)
+	}
+	if proxyURL.Hostname() == "" || proxyURL.Port() == "" {
+		return "", fmt.Errorf("host and port are required")
+	}
+	port, err := strconv.Atoi(proxyURL.Port())
+	if err != nil || port < 1 || port > 65535 {
+		return "", fmt.Errorf("invalid port %q", proxyURL.Port())
+	}
+	if proxyURL.Scheme == "socks4" && proxyURL.User != nil {
+		return "", fmt.Errorf("SOCKS4 user information is not supported")
+	}
+	if proxyURL.Path != "" && proxyURL.Path != "/" {
+		return "", fmt.Errorf("proxy path is not supported")
+	}
+	if proxyURL.RawQuery != "" || proxyURL.Fragment != "" {
+		return "", fmt.Errorf("proxy query and fragment are not supported")
+	}
+	return proxyURL.String(), nil
 }
 
 // parseArgs parses and validates the command line. Like argparse it accepts
@@ -546,26 +598,11 @@ func parseArgs(args []string) (*Config, error) {
 
 	// proxy
 	if f.Proxy != "" {
-		proxyPatterns := []struct {
-			pattern string
-			scheme  string
-		}{
-			{`^socks5:(.*):(\d+)$`, "socks5"},
-			{`^socks4:(.*):(\d+)$`, "socks4"},
-			{`^http://(.*):(\d+)$`, "http"},
-			{`^(.*):(\d+)$`, "socks5"},
+		proxy, err := normalizeProxy(f.Proxy)
+		if err != nil {
+			return nil, fmt.Errorf("invalid proxy, got `%s`: %w", f.Proxy, err)
 		}
-		valid := false
-		for _, p := range proxyPatterns {
-			if m := regexp.MustCompile(p.pattern).FindStringSubmatch(f.Proxy); m != nil {
-				cfg.Proxy = fmt.Sprintf("%s://%s:%s", p.scheme, m[1], m[2])
-				valid = true
-				break
-			}
-		}
-		if !valid {
-			return nil, fmt.Errorf("invalid proxy, got `%s`", f.Proxy)
-		}
+		cfg.Proxy = proxy
 	}
 
 	// output directory

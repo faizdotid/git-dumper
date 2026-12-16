@@ -183,3 +183,115 @@ func TestFixtureServer(t *testing.T) {
 		})
 	}
 }
+
+func TestEndToEndDetachedHEAD(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not available for the final checkout")
+	}
+	src := t.TempDir()
+	head := initFixtureRepo(t, src)
+	repo, err := git.PlainOpen(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.Storer.SetReference(plumbing.NewHashReference(plumbing.HEAD, head)); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"refs", "logs"} {
+		if err := os.RemoveAll(filepath.Join(src, ".git", name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	srv := httptest.NewServer(noListingHandler(src))
+	defer srv.Close()
+	dump := filepath.Join(t.TempDir(), "dump")
+	cfg := &Config{URL: srv.URL, Directory: dump, Jobs: 4, Retry: 2, Timeout: 10, Method: http.MethodGet, Headers: map[string]string{"User-Agent": "git-dumper-test"}}
+	if rc := fetchGit(cfg); rc != 0 {
+		t.Fatalf("fetchGit returned %d", rc)
+	}
+	dumped, err := git.PlainOpen(dump)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, err := dumped.Head()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ref.Hash() != head {
+		t.Fatalf("HEAD = %s, want %s", ref.Hash(), head)
+	}
+	content, err := os.ReadFile(filepath.Join(dump, "a.txt"))
+	if err != nil || string(content) != "hello\n" {
+		t.Fatalf("a.txt = %q, err=%v", content, err)
+	}
+}
+
+func TestEndToEndAnnotatedTagTarget(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not available for the final checkout")
+	}
+	src := t.TempDir()
+	base := initFixtureRepo(t, src)
+	repo, err := git.PlainOpen(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wt, err := repo.Worktree()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "a.txt"), []byte("tag target\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wt.Add("a.txt"); err != nil {
+		t.Fatal(err)
+	}
+	sig := &object.Signature{Name: "t", Email: "t@example.invalid", When: time.Unix(1, 0)}
+	target, err := wt.Commit("tag target", &git.CommitOptions{Author: sig})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.CreateTag("v1", target, &git.CreateTagOptions{Tagger: sig, Message: "tag"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := wt.Reset(&git.ResetOptions{Commit: base, Mode: git.HardReset}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.Storer.SetReference(plumbing.NewHashReference(plumbing.Master, base)); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("git", "-C", src, "pack-refs", "--all")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git pack-refs: %v\n%s", err, output)
+	}
+	if err := os.RemoveAll(filepath.Join(src, ".git", "logs")); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(noListingHandler(src))
+	defer srv.Close()
+	dump := filepath.Join(t.TempDir(), "dump")
+	cfg := &Config{URL: srv.URL, Directory: dump, Jobs: 4, Retry: 2, Timeout: 10, Method: http.MethodGet, Headers: map[string]string{"User-Agent": "git-dumper-test"}}
+	if rc := fetchGit(cfg); rc != 0 {
+		t.Fatalf("fetchGit returned %d", rc)
+	}
+	dumped, err := git.PlainOpen(dump)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dumped.CommitObject(target); err != nil {
+		t.Fatalf("annotated tag target %s was not restored: %v", target, err)
+	}
+	ref, err := dumped.Tag("v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tag, err := dumped.TagObject(ref.Hash())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tag.Target != target {
+		t.Fatalf("tag target = %s, want %s", tag.Target, target)
+	}
+}

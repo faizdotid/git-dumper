@@ -1,14 +1,19 @@
 package main
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"io"
+	"math"
+	"mime"
 	"net/http"
 	urlpkg "net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync/atomic"
 
 	"golang.org/x/net/html"
 )
@@ -17,12 +22,31 @@ import (
 // version (one requests.Session per process), a single http.Client is safe
 // for concurrent use and is shared by all goroutines.
 type fetcher struct {
-	cfg    *Config
-	client *http.Client
+	cfg              *Config
+	client           *http.Client
+	requiredFailures atomic.Int32
+}
+
+func (f *fetcher) failRequired() {
+	f.requiredFailures.Add(1)
+}
+
+func (f *fetcher) result() int {
+	if failures := f.requiredFailures.Load(); failures > 0 {
+		eprintf("[!] Dump incomplete: %d required operation(s) failed\n", failures)
+		return 1
+	}
+	return 0
 }
 
 func isHTML(resp *http.Response) bool {
-	return strings.Contains(resp.Header.Get("Content-Type"), "text/html")
+	contentType := resp.Header.Get("Content-Type")
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err == nil {
+		return strings.EqualFold(mediaType, "text/html")
+	}
+	baseType := strings.TrimSpace(strings.SplitN(contentType, ";", 2)[0])
+	return strings.EqualFold(baseType, "text/html")
 }
 
 // rejectReason describes why a response was rejected. The format string takes
@@ -53,6 +77,27 @@ func verifyResponse(resp *http.Response, anyStatus bool) (bool, *rejectReason) {
 	return true, nil
 }
 
+var errEmptyResponse = errors.New("zero-length body (nothing to save)")
+
+// readResponseBody reads a non-empty body while enforcing the maximum size.
+func readResponseBody(body io.Reader, maxSize int64) ([]byte, error) {
+	var reader io.Reader = body
+	if maxSize > 0 && maxSize < math.MaxInt64 {
+		reader = io.LimitReader(body, maxSize+1)
+	}
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		return nil, err
+	}
+	if maxSize > 0 && int64(len(data)) > maxSize {
+		return nil, fmt.Errorf("response exceeds --max-size (%d bytes)", maxSize)
+	}
+	if len(data) == 0 {
+		return nil, errEmptyResponse
+	}
+	return data, nil
+}
+
 func (f *fetcher) reject(resp *http.Response, path string, reason *rejectReason) {
 	// drain the (usually small) error body so the connection can be reused;
 	// undrained bodies force a new TCP connection for the next request
@@ -62,9 +107,9 @@ func (f *fetcher) reject(resp *http.Response, path string, reason *rejectReason)
 	eprintf(reason.format, args...)
 }
 
-// writeResponse streams the response body to directory/path. When
+// writeResponse streams a non-empty response body to directory/path. When
 // cfg.MaxSize > 0, oversized responses are rejected and the partial file is
-// removed.
+// removed. Empty responses and write/close errors also remove the file.
 func (f *fetcher) writeResponse(resp *http.Response, path string) error {
 	abspath, err := filepath.Abs(filepath.Join(f.cfg.Directory, path))
 	if err != nil {
@@ -78,10 +123,9 @@ func (f *fetcher) writeResponse(resp *http.Response, path string) error {
 	if err != nil {
 		return err
 	}
-	defer out.Close()
 
 	var reader io.Reader = resp.Body
-	if f.cfg.MaxSize > 0 {
+	if f.cfg.MaxSize > 0 && f.cfg.MaxSize < math.MaxInt64 {
 		reader = io.LimitReader(resp.Body, f.cfg.MaxSize+1)
 	}
 	n, err := io.Copy(out, reader)
@@ -94,6 +138,15 @@ func (f *fetcher) writeResponse(resp *http.Response, path string) error {
 		out.Close()
 		os.Remove(abspath)
 		return fmt.Errorf("response exceeds --max-size (%d bytes)", f.cfg.MaxSize)
+	}
+	if n == 0 {
+		out.Close()
+		os.Remove(abspath)
+		return errEmptyResponse
+	}
+	if err := out.Close(); err != nil {
+		os.Remove(abspath)
+		return err
 	}
 	return nil
 }
@@ -132,8 +185,17 @@ func getIndexedFiles(body io.Reader) []string {
 	return files
 }
 
-// downloadTask downloads a single file (DownloadWorker).
+// downloadTask downloads an optional discovery file (DownloadWorker).
 func (f *fetcher) downloadTask(path string) []string {
+	return f.download(path, false)
+}
+
+// requiredDownloadTask downloads a file whose absence makes the dump incomplete.
+func (f *fetcher) requiredDownloadTask(path string) []string {
+	return f.download(path, true)
+}
+
+func (f *fetcher) download(path string, required bool) []string {
 	if fileExists(filepath.Join(f.cfg.Directory, path)) {
 		printf("[=] Already downloaded %s/%s\n", f.cfg.URL, path)
 		return nil
@@ -141,6 +203,9 @@ func (f *fetcher) downloadTask(path string) []string {
 
 	resp, err := f.request(path)
 	if err != nil {
+		if required {
+			f.failRequired()
+		}
 		eprintf("[-] %s/%s: request failed: %s\n", f.cfg.URL, path, err)
 		return nil
 	}
@@ -149,11 +214,17 @@ func (f *fetcher) downloadTask(path string) []string {
 	printf("[*] Fetching %s/%s [%d]\n", f.cfg.URL, path, resp.StatusCode)
 
 	if valid, reason := verifyResponse(resp, f.cfg.AnyStatus); !valid {
+		if required {
+			f.failRequired()
+		}
 		f.reject(resp, path, reason)
 		return nil
 	}
 
 	if err := f.writeResponse(resp, path); err != nil {
+		if required {
+			f.failRequired()
+		}
 		eprintf("[-] %s/%s: failed to write to disk: %s\n", f.cfg.URL, path, err)
 	}
 	return nil
@@ -161,6 +232,7 @@ func (f *fetcher) downloadTask(path string) []string {
 
 // recursiveDownloadTask downloads a directory recursively (RecursiveDownloadWorker).
 func (f *fetcher) recursiveDownloadTask(path string) []string {
+	required := path != ".gitignore"
 	if fileExists(filepath.Join(f.cfg.Directory, path)) {
 		printf("[=] Already downloaded %s/%s\n", f.cfg.URL, path)
 		return nil
@@ -168,6 +240,9 @@ func (f *fetcher) recursiveDownloadTask(path string) []string {
 
 	resp, err := f.request(path)
 	if err != nil {
+		if required {
+			f.failRequired()
+		}
 		eprintf("[-] %s/%s: request failed: %s\n", f.cfg.URL, path, err)
 		return nil
 	}
@@ -183,12 +258,23 @@ func (f *fetcher) recursiveDownloadTask(path string) []string {
 
 	if strings.HasSuffix(path, "/") { // directory index
 		if !isHTML(resp) {
+			if required {
+				f.failRequired()
+			}
 			eprintf("[-] %s/%s: expected HTML directory index, got %s\n", f.cfg.URL, path, resp.Header.Get("Content-Type"))
 			return nil
 		}
 
+		body, err := readResponseBody(resp.Body, f.cfg.MaxSize)
+		if err != nil {
+			if required {
+				f.failRequired()
+			}
+			eprintf("[-] %s/%s: failed to read directory index: %s\n", f.cfg.URL, path, err)
+			return nil
+		}
 		var tasks []string
-		for _, filename := range getIndexedFiles(resp.Body) {
+		for _, filename := range getIndexedFiles(bytes.NewReader(body)) {
 			tasks = append(tasks, path+filename)
 		}
 		return tasks
@@ -196,11 +282,17 @@ func (f *fetcher) recursiveDownloadTask(path string) []string {
 
 	// file
 	if valid, reason := verifyResponse(resp, f.cfg.AnyStatus); !valid {
+		if required {
+			f.failRequired()
+		}
 		f.reject(resp, path, reason)
 		return nil
 	}
 
 	if err := f.writeResponse(resp, path); err != nil {
+		if required {
+			f.failRequired()
+		}
 		eprintf("[-] %s/%s: failed to write to disk: %s\n", f.cfg.URL, path, err)
 	}
 	return nil
@@ -210,8 +302,12 @@ var refRegex = regexp.MustCompile(`refs(/[a-zA-Z0-9\-\.\_\*]+)+`)
 
 // findRefsTask finds refs/ mentioned in fetched files (FindRefsWorker).
 func (f *fetcher) findRefsTask(path string) []string {
+	required := path == ".git/HEAD" || path == ".git/config"
 	resp, err := f.request(path)
 	if err != nil {
+		if required {
+			f.failRequired()
+		}
 		eprintf("[-] %s/%s: request failed: %s\n", f.cfg.URL, path, err)
 		return nil
 	}
@@ -220,29 +316,37 @@ func (f *fetcher) findRefsTask(path string) []string {
 	printf("[*] Fetching %s/%s [%d]\n", f.cfg.URL, path, resp.StatusCode)
 
 	if valid, reason := verifyResponse(resp, f.cfg.AnyStatus); !valid {
+		if required {
+			f.failRequired()
+		}
 		f.reject(resp, path, reason)
 		return nil
 	}
 
-	var reader io.Reader = resp.Body
-	if f.cfg.MaxSize > 0 {
-		reader = io.LimitReader(resp.Body, f.cfg.MaxSize+1)
-	}
-	body, err := io.ReadAll(reader)
+	body, err := readResponseBody(resp.Body, f.cfg.MaxSize)
 	if err != nil {
+		if required {
+			f.failRequired()
+		}
 		eprintf("[-] %s/%s: failed to read response body: %s\n", f.cfg.URL, path, err)
-		return nil
-	}
-	if f.cfg.MaxSize > 0 && int64(len(body)) > f.cfg.MaxSize {
-		eprintf("[-] %s/%s: response exceeds --max-size (%d bytes)\n", f.cfg.URL, path, f.cfg.MaxSize)
 		return nil
 	}
 
 	abspath, err := filepath.Abs(filepath.Join(f.cfg.Directory, path))
-	if err == nil {
-		if err := createIntermediateDirs(abspath); err == nil {
-			os.WriteFile(abspath, body, 0o644)
-		}
+	if err != nil {
+		f.failRequired()
+		eprintf("[-] %s/%s: failed to resolve destination: %s\n", f.cfg.URL, path, err)
+		return nil
+	}
+	if err := createIntermediateDirs(abspath); err != nil {
+		f.failRequired()
+		eprintf("[-] %s/%s: failed to create destination directories: %s\n", f.cfg.URL, path, err)
+		return nil
+	}
+	if err := os.WriteFile(abspath, body, 0o644); err != nil {
+		f.failRequired()
+		eprintf("[-] %s/%s: failed to write to disk: %s\n", f.cfg.URL, path, err)
+		return nil
 	}
 
 	// find refs
@@ -259,18 +363,25 @@ func (f *fetcher) findRefsTask(path string) []string {
 // references (FindObjectsWorker).
 func (f *fetcher) findObjectsTask(obj string) []string {
 	if !isSHA1(obj) {
+		f.failRequired()
 		eprintf("[-] %s: invalid object id %q\n", f.cfg.URL, obj)
 		return nil
 	}
 
 	path := ".git/objects/" + obj[:2] + "/" + obj[2:]
-	abspath, _ := filepath.Abs(filepath.Join(f.cfg.Directory, path))
+	abspath, err := filepath.Abs(filepath.Join(f.cfg.Directory, path))
+	if err != nil {
+		f.failRequired()
+		eprintf("[-] %s/%s: failed to resolve destination: %s\n", f.cfg.URL, path, err)
+		return nil
+	}
 
 	if fileExists(abspath) {
 		printf("[=] Already downloaded %s/%s\n", f.cfg.URL, path)
 	} else {
 		resp, err := f.request(path)
 		if err != nil {
+			f.failRequired()
 			eprintf("[-] %s/%s: request failed: %s\n", f.cfg.URL, path, err)
 			return nil
 		}
@@ -279,11 +390,13 @@ func (f *fetcher) findObjectsTask(obj string) []string {
 		printf("[*] Fetching %s/%s [%d]\n", f.cfg.URL, path, resp.StatusCode)
 
 		if valid, reason := verifyResponse(resp, f.cfg.AnyStatus); !valid {
+			f.failRequired()
 			f.reject(resp, path, reason)
 			return nil
 		}
 
 		if err := f.writeResponse(resp, path); err != nil {
+			f.failRequired()
 			eprintf("[-] %s/%s: failed to write to disk: %s\n", f.cfg.URL, path, err)
 			return nil
 		}
@@ -292,6 +405,7 @@ func (f *fetcher) findObjectsTask(obj string) []string {
 	// parse object file to find other objects
 	refs, err := getReferencedSHA1(abspath)
 	if err != nil {
+		f.failRequired()
 		eprintf("[-] %s: cannot parse object file: %s\n", abspath, err)
 		return nil
 	}

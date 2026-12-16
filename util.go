@@ -82,6 +82,7 @@ var unsafeCoreKeys = map[string]bool{
 	"editor":     true,
 	"pager":      true,
 	"hookspath":  true,
+	"worktree":   true,
 }
 
 // unsafeFilterKeys are keys of a [filter "<name>"] section that execute

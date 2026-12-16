@@ -29,6 +29,9 @@ func TestIsHTML(t *testing.T) {
 	}{
 		{"text/html", true},
 		{"text/html; charset=utf-8", true},
+		{"Text/HTML", true},
+		{"TEXT/HTML; charset=utf-8", true},
+		{"text/html; malformed", true},
 		{"application/octet-stream", false},
 		{"text/plain", false},
 		{"", false},

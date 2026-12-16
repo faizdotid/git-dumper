@@ -131,6 +131,16 @@ func TestSanitizeConfigContent(t *testing.T) {
 			want:  "[core]\n# \thooksPath = /tmp/hooks\n",
 		},
 		{
+			name:  "worktree",
+			input: "[core]\n\tworktree = /tmp/outside\n",
+			want:  "[core]\n# \tworktree = /tmp/outside\n",
+		},
+		{
+			name:  "dotted worktree",
+			input: "core.worktree = /tmp/outside\n",
+			want:  "# core.worktree = /tmp/outside\n",
+		},
+		{
 			name:  "line continuation",
 			input: "[core]\n\teditor = vim \\\n\t\t--noplugin\n",
 			want:  "[core]\n# \teditor = vim \\\n# \t\t--noplugin\n",
@@ -294,6 +304,7 @@ func TestIsUnsafeConfigKey(t *testing.T) {
 		want    bool
 	}{
 		{"core", "fsmonitor", true},
+		{"core", "worktree", true},
 		{"core", "editor", true},
 		{"core", "bare", false},
 		{"filter", "smudge", true},
